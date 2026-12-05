@@ -1,26 +1,53 @@
-====================================================================
---  BLOX FRUITS - AUTO FRUIT HUNTER  v1.2
---  v1.2: tự nhận tên trái (game đổi tên / thêm trái mới vẫn nhặt được)
---        + sửa lỗi thiếu hàm fruitsInBackpack (AutoStore chạy được)
---  Tính năng:
---    + Tự nhặt trái (teleport tới trái + firetouch)
---    + Tự cất trái vào kho (tới NPC Fruit Dealer + remote dự phòng)
---    + Tự hop server (Roblox public server list)
---    + Dự đoán server sắp ra trái -> đứng lại đợi -> hop
---    + Ưu tiên hop vào server ĐÃ TỪNG có trái / sắp tới giờ ra trái
---    + Nhớ server qua file (Delta iOS / Solara / Wave...)
---  Dùng: inject executor (ưu tiên Delta iOS) -> paste -> Execute
 --=====================================================================
+--  BLOX FRUITS - AUTO FRUIT HUNTER  v2.0
+--  v2.0: + dựng MENU trước mọi thứ (không còn cảnh "bật không chạy, không hiện menu")
+--        + chờ vào game rồi mới chạy (Execute lúc còn ở menu Roblox = LocalPlayer nil)
+--        + bọc toàn bộ trong pcall -> lỗi in thẳng ra console, không chết im lặng
+--        + THÊM: tự chọn phe HẢI QUÂN (Marines) khi vào map
+--  Tính năng cũ: tự nhặt trái / tự cất / tự hop / dự đoán giờ ra trái / chống AFK
+--  Dùng: vào Blox Fruits (đứng trong map) -> inject Delta -> paste -> Execute
+--=====================================================================
+print("[FruitHunter] v2.0 đang nạp...")
 
-local Players           = game:GetService("Players")
-local Workspace         = game:GetService("Workspace")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local TeleportService   = game:GetService("TeleportService")
-local HttpService       = game:GetService("HttpService")
-local VirtualUser       = game:GetService("VirtualUser")
-local StarterGui        = game:GetService("StarterGui")
+local __ok, __err = pcall(function()
 
-local LP = Players.LocalPlayer
+local function safeService(name)
+    local ok, s = pcall(function() return game:GetService(name) end)
+    if ok then return s end
+    return nil
+end
+
+local Players           = safeService("Players")
+local Workspace         = safeService("Workspace")
+local ReplicatedStorage = safeService("ReplicatedStorage")
+local TeleportService   = safeService("TeleportService")
+local HttpService       = safeService("HttpService")
+local VirtualUser       = safeService("VirtualUser")
+local StarterGui        = safeService("StarterGui")
+local Teams             = safeService("Teams")
+local RunService        = safeService("RunService")
+
+local LP = Players and Players.LocalPlayer
+
+-- Nếu Execute lúc còn ở màn hình chờ / chưa vào map thì LocalPlayer = nil.
+-- Chờ tối đa 60s, vẫn không có thì báo rõ ra console.
+local waitedBoot = 0
+while not LP and waitedBoot < 60 do
+    task.wait(0.25)
+    waitedBoot = waitedBoot + 0.25
+    LP = Players and Players.LocalPlayer
+end
+
+if not LP then
+    error("Chưa vào game (LocalPlayer = nil). Vào Blox Fruits, đứng trong map rồi Execute lại.")
+end
+
+-- Chờ PlayerGui sẵn sàng để vẽ menu
+pcall(function()
+    if not LP:FindFirstChildOfClass("PlayerGui") then
+        LP:WaitForChild("PlayerGui", 20)
+    end
+end)
 
 --============================ CONFIG ================================--
 local CONFIG = {
@@ -36,6 +63,8 @@ local CONFIG = {
     FruitCycle   = 20 * 60,   -- chu kỳ trái mặc định (giây) - tự chỉnh theo thực tế
     TeleDelay    = 0.40,      -- delay sau khi teleport tới trái
     HopCooldown  = 12,        -- chống hop liên tục
+    AutoMarine   = true,      -- tự chọn phe Hải quân khi vào map
+    MarineRetry  = 25,        -- giây giãn cách giữa 2 lần thử chọn phe
 }
 
 --================ DANH SÁCH TRÁI (v1.2 - TỰ NHẬN TÊN MỚI) ===========--
@@ -644,10 +673,274 @@ local function storeFruits()
     return done
 end
 
+--====================== TỰ CHỌN PHE HẢI QUÂN =======================--
+-- Blox Fruits: phe chọn qua remote CommF_ ("SetTeam","Marines"),
+-- hoặc nói chuyện NPC (Military Soldier / Marine) rồi bấm nút trong hội thoại.
+-- Ở đây thử lần lượt cả 3 đường, đường nào ăn thì thôi.
+
+local MARINE = { trying = false, attempts = 0, lastAt = 0, blocked = false }
+
+local function teamName()
+    local n = "None"
+    pcall(function()
+        if LP.Team then n = tostring(LP.Team.Name) end
+    end)
+    if n == "None" or n == "" then
+        pcall(function()
+            local a = LP:GetAttribute("Team")
+            if a ~= nil then n = tostring(a) end
+        end)
+    end
+    return n
+end
+
+local function marineWord(txt)
+    local n = string.lower(tostring(txt or ""))
+    if n == "" then return false end
+    if string.find(n, "marine", 1, true) then return true end
+    if string.find(n, "hải quân", 1, true) then return true end
+    if string.find(n, "hai quan", 1, true) then return true end
+    if string.find(n, "lính thủy", 1, true) then return true end
+    return false
+end
+
+local function isMarine()
+    if marineWord(teamName()) then return true end
+    -- game có bản không dùng Teams -> soi thêm attribute (Team / Faction / Marine...)
+    local hit = false
+    pcall(function()
+        for k, v in pairs(LP:GetAttributes()) do
+            local kn = string.lower(tostring(k))
+            if string.find(kn, "team", 1, true) or string.find(kn, "faction", 1, true)
+               or string.find(kn, "marine", 1, true) then
+                if marineWord(v) then hit = true end
+            end
+        end
+    end)
+    return hit
+end
+
+-- Bấm 1 nút GUI: getconnections -> firesignal -> VirtualUser click
+local function fireGuiButton(btn)
+    local fired = false
+    if not btn then return false end
+
+    pcall(function()
+        if type(getconnections) == "function" then
+            local conns = getconnections(btn.MouseButton1Click)
+            for i = 1, #conns do
+                local c = conns[i]
+                if type(c.Fire) == "function" then
+                    c:Fire()
+                    fired = true
+                elseif type(c.fire) == "function" then
+                    c:fire()
+                    fired = true
+                end
+            end
+        end
+    end)
+
+    if not fired then
+        pcall(function()
+            if type(firesignal) == "function" then
+                firesignal(btn.MouseButton1Click)
+                fired = true
+            end
+        end)
+    end
+
+    if not fired then
+        pcall(function()
+            if VirtualUser and type(VirtualUser.ClickButton1) == "function" then
+                local ap  = btn.AbsolutePosition
+                local asz = btn.AbsoluteSize
+                VirtualUser:ClickButton1(Vector2.new(ap.X + asz.X * 0.5, ap.Y + asz.Y * 0.5))
+                fired = true
+            end
+        end)
+    end
+
+    return fired
+end
+
+local isMarineWord = marineWord
+
+local function findButtons(word)
+    local out = {}
+    local pg = (LP and LP:FindFirstChildOfClass("PlayerGui")) or nil
+    if not pg then return out end
+    local list = {}
+    pcall(function() list = pg:GetDescendants() end)
+    for i = 1, #list do
+        local o = list[i]
+        if o:IsA("TextButton") or o:IsA("ImageButton") then
+            local txt = ""
+            pcall(function() txt = o.Text end)
+            if isMarineWord(txt) then out[#out + 1] = o end
+        end
+    end
+    return out
+end
+
+local function findFactionNpc()
+    local keys = { "marine", "military", "soldier", "hải quân", "hai quan", "commander" }
+    local found = nil
+
+    local function scan(container)
+        if found or not container then return end
+        pcall(function()
+            local kids = container:GetChildren()
+            for i = 1, #kids do
+                local o = kids[i]
+                local nm = string.lower(tostring(o.Name))
+                for k = 1, #keys do
+                    if string.find(nm, keys[k], 1, true) then
+                        local pr = o:FindFirstChildWhichIsA("ProximityPrompt", true)
+                        if pr then
+                            local talk = false
+                            pcall(function()
+                                local at = string.lower(tostring(pr.ActionText or ""))
+                                local on = string.lower(tostring(pr.ObjectText or ""))
+                                local pn = string.lower(tostring(pr.Name or ""))
+                                if string.find(at, "talk", 1, true) or string.find(at, "nói", 1, true)
+                                   or string.find(pn, "talk", 1, true)
+                                   or string.find(on, "talk", 1, true) then
+                                    talk = true
+                                end
+                            end)
+                            if talk then
+                                found = o
+                                return
+                            end
+                        end
+                    end
+                end
+            end
+        end)
+    end
+
+    scan(Workspace)
+    pcall(function() scan(Workspace:FindFirstChild("NPCs")) end)
+    pcall(function() scan(Workspace:FindFirstChild("Characters")) end)
+    return found
+end
+
+local function firePromptsIn(root)
+    local n = 0
+    if not root then return 0 end
+    pcall(function()
+        local list = root:GetDescendants()
+        for i = 1, #list do
+            local p = list[i]
+            if p:IsA("ProximityPrompt") then
+                pcall(function()
+                    if type(fireproximityprompt) == "function" then
+                        fireproximityprompt(p, 0)
+                    else
+                        p:InputHoldBegin()
+                        p:InputHoldEnd()
+                    end
+                end)
+                n = n + 1
+            end
+        end
+    end)
+    return n
+end
+
+local function tryRemoteTeam()
+    local remotes = ReplicatedStorage and ReplicatedStorage:FindFirstChild("Remotes")
+    local cf = remotes and remotes:FindFirstChild("CommF_")
+    if not cf then return false, "không thấy Remotes.CommF_" end
+
+    local tries = {
+        { "SetTeam", "Marines" },
+        { "SetTeam", "Marine" },
+        { "SetTeam", "Marines", true },
+        { "ChangeTeam", "Marines" },
+        { "ChooseTeam", "Marines" },
+    }
+
+    for i = 1, #tries do
+        local ret = nil
+        pcall(function() ret = cf:InvokeServer(unpack(tries[i])) end)
+        task.wait(0.8)
+        if marineWord(ret) then
+            return true, "remote " .. table.concat(tries[i], " ") .. " -> " .. tostring(ret)
+        end
+        if isMarine() then
+            return true, "remote " .. table.concat(tries[i], " ")
+        end
+    end
+
+    return false, "remote không đổi được"
+end
+
+local function chooseMarine(verbose)
+    if MARINE.trying then return false, "đang thử" end
+    if isMarine() then return true, "đã là Hải quân" end
+
+    MARINE.trying   = true
+    MARINE.attempts = MARINE.attempts + 1
+    MARINE.lastAt   = os.time()
+    local why = "không rõ"
+
+    -- 1) remote
+    local okR, r = tryRemoteTeam()
+    if okR then
+        MARINE.trying = false
+        if verbose then log("Chọn phe OK bằng " .. tostring(r)) end
+        return true, r
+    end
+    why = tostring(r)
+
+    -- 2) NPC + ProximityPrompt -> nút Marine trong hội thoại
+    local npc = findFactionNpc()
+    if npc then
+        local hrp = getHRP()
+        if hrp then
+            pcall(function()
+                local pos = npc:GetPivot().Position
+                hrp.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0))
+            end)
+            task.wait(1.2)
+        end
+        firePromptsIn(npc)
+        task.wait(1.2)
+
+        local btns = findButtons("marine")
+        for i = 1, #btns do
+            fireGuiButton(btns[i])
+            task.wait(0.9)
+            if isMarine() then
+                MARINE.trying = false
+                if verbose then log("Chọn phe OK qua NPC " .. npc.Name) end
+                return true, "NPC " .. npc.Name
+            end
+        end
+        why = why .. " | NPC " .. npc.Name .. " (" .. #btns .. " nút Marine)"
+        if verbose then log("NPC phe: " .. npc:GetFullName() .. " - nút Marine: " .. #btns) end
+    else
+        why = why .. " | không thấy NPC phe"
+    end
+
+    task.wait(0.8)
+    if isMarine() then
+        MARINE.trying = false
+        return true, "đổi sau khi bấm"
+    end
+
+    MARINE.trying = false
+    if verbose then log("Chọn phe thất bại: " .. why) end
+    return false, why
+end
+
 --=========================== CHẨN ĐOÁN =============================--
 local function diagnose()
     log("========== CHẨN ĐOÁN ==========")
     log("JobId: " .. tostring(game.JobId) .. " | PlaceId: " .. tostring(game.PlaceId))
+    log("Phe hiện tại: " .. teamName() .. (isMarine() and "  (Hải quân ✔)" or "  (chưa phải Hải quân)"))
 
     local bp = LP:FindFirstChild("Backpack")
     local bn = {}
@@ -718,6 +1011,10 @@ local function diagnose()
     end)
     log("Remote có chữ 'store': " .. (#st > 0 and table.concat(st, " | ") or "không có"))
     log("Cách cất ăn lần cuối: " .. tostring(State.lastStoreMethod or "-"))
+    local mb = findButtons("marine")
+    log("Nút có chữ Marine trên màn hình: " .. #mb)
+    local fnpc = findFactionNpc()
+    log("NPC phe tìm thấy: " .. (fnpc and fnpc:GetFullName() or "không có"))
     log("===============================")
 end
 
@@ -868,114 +1165,6 @@ local function hopNow()
     State.hopping = false
 end
 
---=========================== VÒNG QUÉT TRÁI =========================--
-task.spawn(function()
-    local known = {}
-    while State.running do
-        task.wait(0.35)
-        local list = scanWorldFruits()
-
-        for i = 1, #list do
-            local f = list[i]
-            if not known[f.obj] then
-                known[f.obj] = true
-                registerSpawn()
-                log("Phát hiện trái: " .. f.name)
-                if CONFIG.AutoCollect then
-                    table.insert(State.pending, f)
-                end
-            end
-        end
-
-        for obj in pairs(known) do
-            if not obj.Parent then known[obj] = nil end
-        end
-    end
-end)
-
---======================= VÒNG NHẶT TRÁI (QUEUE) =====================--
-task.spawn(function()
-    while State.running do
-        task.wait(0.2)
-        if #State.pending > 0 then
-            local f = table.remove(State.pending, 1)
-            if f and f.part and f.part.Parent then
-                collectFruit(f)
-                task.wait(0.5)
-            end
-        end
-    end
-end)
-
---========================== VÒNG QUYẾT ĐỊNH =========================--
-task.spawn(function()
-    task.wait(4)
-    while State.running do
-        task.wait(1)
-        local now = os.time()
-
-        -- 1) cất trái nếu đủ số lượng
-        if CONFIG.AutoStore then
-            local inv = fruitsInBackpack()
-            if #inv >= CONFIG.StoreAfter then
-                storeFruits()
-            end
-        end
-
-        -- 2) có trái trên map -> ở lại nhặt
-        local onMap = scanWorldFruits()
-        State.fruits = onMap
-
-        if #onMap > 0 then
-            State.status = "Trên map có " .. #onMap .. " trái - đang nhặt"
-            State.hopReadyAt = now + 12
-        else
-            local waiting = false
-            local pred = predictNext(game.JobId)
-
-            if CONFIG.SmartWait and pred then
-                local dt = pred - now
-                if dt >= -30 and dt <= CONFIG.WaitFruitSec then
-                    waiting = true
-                    if dt > 0 then
-                        State.status = "Server này sắp ra trái (~" .. dt .. "s) - đứng đợi"
-                    else
-                        State.status = "Quá giờ dự đoán - chờ thêm chút"
-                    end
-                    local hold = now + math.max(30, dt + 30)
-                    if State.hopReadyAt == nil or hold > State.hopReadyAt then
-                        State.hopReadyAt = hold
-                    end
-                end
-            end
-
-            if not waiting then
-                State.status = "Không có trái - chuẩn bị hop"
-            end
-        end
-
-        -- 3) hop khi hết thời gian chờ
-        local ready = State.hopReadyAt or (State.joinAt + CONFIG.HopDelay)
-        if CONFIG.AutoHop and now >= ready and (now - State.lastHop) > CONFIG.HopCooldown then
-            State.lastHop       = now
-            State.hopReadyAt    = now + CONFIG.HopDelay
-            hopNow()
-        end
-    end
-end)
-
---============================= ANTI AFK =============================--
-if CONFIG.AntiAFK then
-    pcall(function()
-        LP.Idled:Connect(function()
-            pcall(function()
-                VirtualUser:CaptureController()
-                VirtualUser:ClickButton2(Vector2.new())
-            end)
-        end)
-    end)
-end
-
 --=============================== UI =================================--
 local UI = {}
 
@@ -1078,11 +1267,12 @@ local function buildUI()
         addToggle("Tự hop server",    "AutoHop",     4)
         addToggle("Đợi trái sắp ra",  "SmartWait",   5)
         addToggle("Chống AFK",        "AntiAFK",     6)
+        addToggle("Tự chọn Hải quân", "AutoMarine",  7)
 
         local actionRow = Instance.new("Frame")
         actionRow.Size                   = UDim2.new(1, 0, 0, 32)
         actionRow.BackgroundTransparency = 1
-        actionRow.LayoutOrder            = 7
+        actionRow.LayoutOrder            = 8
         actionRow.Parent                 = frame
 
         local rowLayout = Instance.new("UIListLayout")
@@ -1113,15 +1303,26 @@ local function buildUI()
 
         addAction("Hop", 1, function()
             task.spawn(function() hopNow() end)
-        end, 0.33)
+        end, 0.25)
 
-        addAction("Cất trái", 2, function()
+        addAction("Cất", 2, function()
             task.spawn(function() storeFruits() end)
-        end, 0.33)
+        end, 0.25)
 
-        addAction("Chẩn đoán", 3, function()
+        addAction("Phe", 3, function()
+            task.spawn(function()
+                MARINE.blocked  = false
+                MARINE.attempts = 0
+                local okm, whym = chooseMarine(true)
+                State.status = okm and "Đã vào phe Hải quân ✔" or ("Phe: " .. tostring(whym))
+                notify("Fruit Hunter", okm and "Đã đổi sang phe Hải quân ✔"
+                                          or ("Không đổi được phe: " .. tostring(whym)), 6)
+            end)
+        end, 0.25)
+
+        addAction("Check", 4, function()
             task.spawn(function() diagnose() end)
-        end, 0.34)
+        end, 0.25)
 
         local status = Instance.new("TextLabel")
         status.Size                   = UDim2.new(1, 0, 0, 0)
@@ -1133,7 +1334,7 @@ local function buildUI()
         status.TextColor3             = Color3.fromRGB(170, 176, 195)
         status.TextXAlignment         = Enum.TextXAlignment.Left
         status.Text                   = "  Đang khởi động..."
-        status.LayoutOrder            = 8
+        status.LayoutOrder            = 9
         status.Parent                 = frame
 
         UI.status = status
@@ -1144,6 +1345,132 @@ local function buildUI()
 end
 
 buildUI()
+
+--=========================== VÒNG QUÉT TRÁI =========================--
+task.spawn(function()
+    local known = {}
+    while State.running do
+        task.wait(0.35)
+        local list = scanWorldFruits()
+
+        for i = 1, #list do
+            local f = list[i]
+            if not known[f.obj] then
+                known[f.obj] = true
+                registerSpawn()
+                log("Phát hiện trái: " .. f.name)
+                if CONFIG.AutoCollect then
+                    table.insert(State.pending, f)
+                end
+            end
+        end
+
+        for obj in pairs(known) do
+            if not obj.Parent then known[obj] = nil end
+        end
+    end
+end)
+
+--======================= VÒNG NHẶT TRÁI (QUEUE) =====================--
+task.spawn(function()
+    while State.running do
+        task.wait(0.2)
+        if #State.pending > 0 then
+            local f = table.remove(State.pending, 1)
+            if f and f.part and f.part.Parent then
+                collectFruit(f)
+                task.wait(0.5)
+            end
+        end
+    end
+end)
+
+--========================== VÒNG QUYẾT ĐỊNH =========================--
+task.spawn(function()
+    task.wait(4)
+    while State.running do
+        task.wait(1)
+        local now = os.time()
+
+        -- 0) tự chọn phe Hải quân
+        if CONFIG.AutoMarine and not MARINE.blocked and not isMarine()
+           and (now - MARINE.lastAt) >= (CONFIG.MarineRetry or 25) then
+            local okm, whym = chooseMarine(false)
+            if okm then
+                State.status = "Đã vào phe Hải quân ✔"
+                log("Phe Hải quân: OK (" .. tostring(whym) .. ")")
+            else
+                State.status = "Phe: chưa đổi được"
+                log("Chọn phe lỗi (" .. MARINE.attempts .. "/5): " .. tostring(whym))
+                if MARINE.attempts >= 5 then
+                    MARINE.blocked = true
+                    log("Thử 5 lần không được -> tạm dừng tự chọn phe. Bấm nút 'Phe' để thử lại.")
+                end
+            end
+        end
+
+        -- 1) cất trái nếu đủ số lượng
+        if CONFIG.AutoStore then
+            local inv = fruitsInBackpack()
+            if #inv >= CONFIG.StoreAfter then
+                storeFruits()
+            end
+        end
+
+        -- 2) có trái trên map -> ở lại nhặt
+        local onMap = scanWorldFruits()
+        State.fruits = onMap
+
+        if #onMap > 0 then
+            State.status = "Trên map có " .. #onMap .. " trái - đang nhặt"
+            State.hopReadyAt = now + 12
+        else
+            local waiting = false
+            local pred = predictNext(game.JobId)
+
+            if CONFIG.SmartWait and pred then
+                local dt = pred - now
+                if dt >= -30 and dt <= CONFIG.WaitFruitSec then
+                    waiting = true
+                    if dt > 0 then
+                        State.status = "Server này sắp ra trái (~" .. dt .. "s) - đứng đợi"
+                    else
+                        State.status = "Quá giờ dự đoán - chờ thêm chút"
+                    end
+                    local hold = now + math.max(30, dt + 30)
+                    if State.hopReadyAt == nil or hold > State.hopReadyAt then
+                        State.hopReadyAt = hold
+                    end
+                end
+            end
+
+            if not waiting then
+                State.status = "Không có trái - chuẩn bị hop"
+            end
+        end
+
+        -- 3) hop khi hết thời gian chờ
+        local ready = State.hopReadyAt or (State.joinAt + CONFIG.HopDelay)
+        if CONFIG.AutoHop and now >= ready and (now - State.lastHop) > CONFIG.HopCooldown then
+            State.lastHop       = now
+            State.hopReadyAt    = now + CONFIG.HopDelay
+            hopNow()
+        end
+    end
+end)
+
+--============================= ANTI AFK =============================--
+if CONFIG.AntiAFK then
+    pcall(function()
+        LP.Idled:Connect(function()
+            pcall(function()
+                VirtualUser:CaptureController()
+                VirtualUser:ClickButton2(Vector2.new())
+            end)
+        end)
+    end)
+end
+
 
 --========================== CẬP NHẬT UI =============================--
 task.spawn(function()
@@ -1172,3 +1499,22 @@ log("Đã load. Nhặt=" .. tostring(CONFIG.AutoCollect)
     .. " Hop=" .. tostring(CONFIG.AutoHop)
     .. " SmartWait=" .. tostring(CONFIG.SmartWait))
 notify("Fruit Hunter", "Đã bật - kiểm tra menu bên trái màn hình", 4)
+
+end)
+
+if not __ok then
+    pcall(function()
+        print("[FruitHunter] ================ LOI ================")
+        print("[FruitHunter] " .. tostring(__err))
+        print("[FruitHunter] ====================================")
+    end)
+    pcall(function()
+        game:GetService("StarterGui"):SetCore("SendNotification", {
+            Title = "Fruit Hunter loi",
+            Text  = tostring(__err),
+            Duration = 12,
+        })
+    end)
+else
+    print("[FruitHunter] load xong OK")
+end
