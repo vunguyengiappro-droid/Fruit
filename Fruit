@@ -1,0 +1,743 @@
+--=====================================================================
+--  BLOX FRUITS - AUTO FRUIT HUNTER  v1.0
+--  Tính năng:
+--    + Tự nhặt trái (teleport tới trái + firetouch)
+--    + Tự cất trái vào kho (Fruit Dealer remote)
+--    + Tự hop server (Roblox public server list)
+--    + Dự đoán server sắp ra trái -> đứng lại đợi -> hop
+--    + Ưu tiên hop vào server ĐÃ TỪNG có trái / sắp tới giờ ra trái
+--    + Nhớ server qua file (Delta iOS / Solara / Wave...)
+--  Dùng: inject executor (ưu tiên Delta iOS) -> paste -> Execute
+--=====================================================================
+
+local Players           = game:GetService("Players")
+local Workspace         = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TeleportService   = game:GetService("TeleportService")
+local HttpService       = game:GetService("HttpService")
+local VirtualUser       = game:GetService("VirtualUser")
+local StarterGui        = game:GetService("StarterGui")
+
+local LP = Players.LocalPlayer
+
+--============================ CONFIG ================================--
+local CONFIG = {
+    AutoCollect  = true,      -- tự nhặt trái
+    AutoStore    = true,      -- tự cất trái vào kho
+    AutoHop      = true,      -- tự hop server
+    SmartWait    = true,      -- dự đoán giờ ra trái -> đứng đợi
+    AntiAFK      = true,      -- chống kick AFK
+    HopDelay     = 45,        -- giây tối thiểu ở 1 server trước khi hop
+    WaitFruitSec = 150,       -- nếu dự đoán trái ra trong X giây -> đứng đợi
+    MaxPlayers   = 10,        -- chỉ hop vào server <= X người
+    StoreAfter   = 1,         -- gom đủ N trái thì đi cất
+    FruitCycle   = 20 * 60,   -- chu kỳ trái mặc định (giây) - tự chỉnh theo thực tế
+    TeleDelay    = 0.40,      -- delay sau khi teleport tới trái
+    HopCooldown  = 12,        -- chống hop liên tục
+}
+
+--======================== DANH SÁCH TRÁI ============================--
+local FRUIT_NAMES = {
+    "Rocket", "Spin", "Chop", "Spring", "Bomb", "Smoke", "Spike",
+    "Flame", "Falcon", "Ice", "Sand", "Dark", "Diamond", "Light",
+    "Rubber", "Barrier", "Ghost", "Magma", "Quake", "Buddha",
+    "Love", "Spider", "Sound", "Phoenix", "Portal", "Rumble",
+    "Pain", "Blizzard", "Gravity", "Mammoth", "T-Rex", "Dough",
+    "Shadow", "Venom", "Control", "Spirit", "Dragon", "Leopard",
+    "Kitsune", "Yeti", "Gas", "Tiger", "Creation",
+}
+local FRUIT_SET = {}
+for i = 1, #FRUIT_NAMES do
+    FRUIT_SET[FRUIT_NAMES[i]] = true
+end
+
+--====================== LƯU / ĐỌC DỮ LIỆU ===========================--
+local FS_DIR = "BF_FruitHunter"
+local FS_OK  = false
+
+if type(writefile) == "function" and type(readfile) == "function"
+   and type(isfolder) == "function" and type(makefolder) == "function" then
+    FS_OK = true
+    pcall(function()
+        if not isfolder(FS_DIR) then makefolder(FS_DIR) end
+    end)
+end
+
+local DB = {}      -- [jobId] = {lastSpawn, interval, hasFruit, seen, players}
+local State = {
+    joinAt      = os.time(),
+    fruits      = {},
+    collected   = 0,
+    stored      = 0,
+    status      = "Đang khởi động...",
+    hopping     = false,
+    lastHop     = 0,
+    hopReadyAt  = nil,
+    running     = true,
+    pending     = {},
+}
+
+local function log(msg)
+    pcall(function() print("[FruitHunter] " .. tostring(msg)) end)
+end
+
+local function notify(title, text, dur)
+    pcall(function()
+        StarterGui:SetCore("SendNotification", {
+            Title = title, Text = text, Duration = dur or 4,
+        })
+    end)
+end
+
+local function saveDB()
+    if not FS_OK then return end
+    pcall(function()
+        writefile(FS_DIR .. "/servers.json", HttpService:JSONEncode(DB))
+        writefile(FS_DIR .. "/config.json", HttpService:JSONEncode(CONFIG))
+    end)
+end
+
+local function loadDB()
+    if not FS_OK then return end
+    pcall(function()
+        if isfile and isfile(FS_DIR .. "/servers.json") then
+            local raw = readfile(FS_DIR .. "/servers.json")
+            local ok, data = pcall(function() return HttpService:JSONDecode(raw) end)
+            if ok and type(data) == "table" then DB = data end
+        end
+        if isfile and isfile(FS_DIR .. "/config.json") then
+            local raw = readfile(FS_DIR .. "/config.json")
+            local ok, data = pcall(function() return HttpService:JSONDecode(raw) end)
+            if ok and type(data) == "table" then
+                for k, v in pairs(data) do
+                    if CONFIG[k] ~= nil and type(v) == type(CONFIG[k]) then
+                        CONFIG[k] = v
+                    end
+                end
+            end
+        end
+    end)
+end
+
+loadDB()
+
+--=========================== TIỆN ÍCH ===============================--
+local function getHRP()
+    local char = LP.Character
+    if not char then return nil end
+    return char:FindFirstChild("HumanoidRootPart")
+end
+
+local function getHum()
+    local char = LP.Character
+    if not char then return nil end
+    return char:FindFirstChildOfClass("Humanoid")
+end
+
+local function fruitNameOf(obj)
+    local name = obj.Name
+    if FRUIT_SET[name] then return name end
+    for fname in pairs(FRUIT_SET) do
+        if string.find(name, fname, 1, true) then return fname end
+    end
+    return nil
+end
+
+--======================= QUÉT TRÁI TRÊN MAP =========================--
+local function scanWorldFruits()
+    local out = {}
+    local seen = {}
+
+    local folder = Workspace:FindFirstChild("Fruits")
+    if folder then
+        local kids = folder:GetChildren()
+        for i = 1, #kids do
+            local obj = kids[i]
+            local fname = fruitNameOf(obj)
+            if fname and not seen[obj] then
+                local part = obj:FindFirstChild("Handle")
+                if not part then
+                    if obj:IsA("BasePart") then
+                        part = obj
+                    else
+                        part = obj:FindFirstChildWhichIsA("BasePart", true)
+                    end
+                end
+                if part then
+                    seen[obj] = true
+                    table.insert(out, { obj = obj, name = fname, part = part })
+                end
+            end
+        end
+    end
+
+    -- fallback: một số map để Tool trái trực tiếp trong Workspace
+    local kids = Workspace:GetChildren()
+    for i = 1, #kids do
+        local obj = kids[i]
+        if not seen[obj] and obj:IsA("Tool") then
+            local fname = fruitNameOf(obj)
+            if fname then
+                local part = obj:FindFirstChild("Handle")
+                if part then
+                    seen[obj] = true
+                    table.insert(out, { obj = obj, name = fname, part = part })
+                end
+            end
+        end
+    end
+
+    return out
+end
+
+--============================ NHẶT TRÁI =============================--
+local collecting = false
+
+local function collectFruit(f)
+    if collecting then return end
+    if not f or not f.part or not f.part.Parent then return end
+    local hrp = getHRP()
+    if not hrp then return end
+
+    collecting = true
+    local target = f.part.Position
+    local name = f.name
+
+    pcall(function()
+        hrp.CFrame = CFrame.new(target + Vector3.new(0, 3, 0))
+        task.wait(CONFIG.TeleDelay)
+
+        if type(firetouchinterest) == "function" then
+            pcall(function()
+                firetouchinterest(hrp, f.part, 0)
+                task.wait(0.05)
+                firetouchinterest(hrp, f.part, 1)
+            end)
+        end
+
+        task.wait(0.15)
+        if f.part and f.part.Parent then
+            hrp.CFrame = CFrame.new(f.part.Position + Vector3.new(0, 2, 0))
+            task.wait(0.30)
+        end
+    end)
+
+    if f.part and f.part.Parent then
+        log("Nhặt trái THẤT BẠI: " .. tostring(name))
+    else
+        State.collected = State.collected + 1
+        log("Đã nhặt: " .. tostring(name) .. " (tổng " .. State.collected .. ")")
+    end
+
+    task.wait(0.2)
+    collecting = false
+end
+
+--============================ CẤT TRÁI ==============================--
+local function commF()
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    if not remotes then return nil end
+    return remotes:FindFirstChild("CommF_")
+end
+
+local function fruitsInBackpack()
+    local list = {}
+    local bp = LP:FindFirstChild("Backpack")
+    if not bp then return list end
+    local kids = bp:GetChildren()
+    for i = 1, #kids do
+        local tool = kids[i]
+        if tool:IsA("Tool") and fruitNameOf(tool) then
+            table.insert(list, tool)
+        end
+    end
+    return list
+end
+
+local function storeFruits()
+    local list = fruitsInBackpack()
+    if #list == 0 then return 0 end
+    local remote = commF()
+    if not remote then
+        log("Không tìm thấy remote CommF_ - không cất được")
+        return 0
+    end
+
+    local done = 0
+    for i = 1, #list do
+        local tool = list[i]
+        local fname = tool.Name
+        if tool.Parent then
+            pcall(function()
+                remote:InvokeServer("StoreFruit", fname)
+            end)
+            task.wait(0.30)
+            if tool.Parent then
+                pcall(function()
+                    remote:InvokeServer("StoreFruit", fname, true)
+                end)
+                task.wait(0.25)
+            end
+            if not tool.Parent then
+                done = done + 1
+            end
+        end
+    end
+
+    if done > 0 then
+        State.stored = State.stored + done
+        log("Đã cất " .. done .. " trái (tổng " .. State.stored .. ")")
+        notify("Fruit Hunter", "Đã cất " .. done .. " trái vào kho", 3)
+    else
+        log("Cất trái thất bại (remote trả lỗi / túi chưa có trái)")
+    end
+    return done
+end
+
+--====================== DỰ ĐOÁN GIỜ RA TRÁI =========================--
+local function recOf(jobId)
+    local rec = DB[jobId]
+    if not rec then
+        rec = {}
+        DB[jobId] = rec
+    end
+    return rec
+end
+
+local function registerSpawn()
+    local now = os.time()
+    local rec = recOf(game.JobId)
+    if rec.lastSpawn then
+        local delta = now - rec.lastSpawn
+        if delta > 120 and delta < 3600 then
+            if rec.interval then
+                rec.interval = (rec.interval * 0.6) + (delta * 0.4)
+            else
+                rec.interval = delta
+            end
+        end
+    end
+    rec.lastSpawn = now
+    rec.hasFruit  = true
+    rec.seen      = now
+    rec.players   = #Players:GetPlayers()
+    saveDB()
+end
+
+local function predictNext(jobId)
+    local rec = DB[jobId]
+    if not rec or not rec.lastSpawn then return nil end
+    local cycle = rec.interval or CONFIG.FruitCycle
+    return rec.lastSpawn + cycle
+end
+
+--=========================== SERVER LIST ============================--
+local function fetchServers()
+    local url = string.format(
+        "https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100",
+        game.PlaceId)
+
+    local okGet, body = pcall(function() return game:HttpGet(url) end)
+    if not okGet or type(body) ~= "string" or #body < 10 then
+        return {}
+    end
+
+    local okDec, data = pcall(function() return HttpService:JSONDecode(body) end)
+    if not okDec or type(data) ~= "table" or type(data.data) ~= "table" then
+        return {}
+    end
+
+    local list = {}
+    for i = 1, #data.data do
+        local s = data.data[i]
+        local playing = tonumber(s.playing) or 0
+        local maxp    = tonumber(s.maxPlayers) or 12
+        if s.id and s.id ~= game.JobId and playing < maxp then
+            table.insert(list, { id = s.id, playing = playing, max = maxp })
+        end
+    end
+    return list
+end
+
+local function scoreServer(srv, now)
+    local score = 0
+    local rec = DB[srv.id]
+
+    if rec then
+        if rec.hasFruit then score = score + 40 end
+        local pred = predictNext(srv.id)
+        if pred then
+            local dt = pred - now
+            if dt <= 0 and dt > -180 then
+                score = score + 120                    -- tới giờ rồi, khả năng cao có trái
+            elseif dt > 0 and dt <= CONFIG.WaitFruitSec then
+                score = score + (100 - (dt / CONFIG.WaitFruitSec) * 60)  -- sắp ra
+            elseif dt > CONFIG.WaitFruitSec and dt <= 600 then
+                score = score + 25
+            end
+        end
+    end
+
+    if srv.playing <= CONFIG.MaxPlayers then
+        score = score + (CONFIG.MaxPlayers - srv.playing) * 2
+    else
+        score = score - 80
+    end
+
+    return score
+end
+
+local function pickServer()
+    local now = os.time()
+    local servers = fetchServers()
+    if #servers == 0 then return nil, nil end
+
+    local best, bestScore = nil, nil
+    for i = 1, #servers do
+        local s = servers[i]
+        local sc = scoreServer(s, now)
+        if bestScore == nil or sc > bestScore then
+            best, bestScore = s, sc
+        end
+    end
+    return best, bestScore
+end
+
+local function hopNow()
+    if State.hopping then return end
+    State.hopping = true
+
+    -- lưu thông tin server hiện tại trước khi đi
+    pcall(function()
+        local rec = recOf(game.JobId)
+        rec.seen = os.time()
+        rec.players = #Players:GetPlayers()
+        saveDB()
+    end)
+
+    if CONFIG.AutoStore then storeFruits() end
+
+    local target = pickServer()
+    if target then
+        local rec = DB[target.id]
+        local note = (rec and rec.hasFruit) and "server có trái" or "server ít người"
+        State.status = "Hop -> " .. string.sub(target.id, 1, 8) .. " (" .. target.playing .. " người, " .. note .. ")"
+        log(State.status)
+        notify("Fruit Hunter", State.status, 4)
+
+        local ok = pcall(function()
+            TeleportService:TeleportToPlaceInstance(game.PlaceId, target.id, LP)
+        end)
+        if not ok then
+            pcall(function() TeleportService:Teleport(game.PlaceId, LP) end)
+        end
+    else
+        State.status = "Không lấy được danh sách server - hop ngẫu nhiên"
+        log(State.status)
+        pcall(function() TeleportService:Teleport(game.PlaceId, LP) end)
+    end
+
+    task.wait(3)
+    State.hopping = false
+end
+
+--=========================== VÒNG QUÉT TRÁI =========================--
+task.spawn(function()
+    local known = {}
+    while State.running do
+        task.wait(0.35)
+        local list = scanWorldFruits()
+
+        for i = 1, #list do
+            local f = list[i]
+            if not known[f.obj] then
+                known[f.obj] = true
+                registerSpawn()
+                log("Phát hiện trái: " .. f.name)
+                if CONFIG.AutoCollect then
+                    table.insert(State.pending, f)
+                end
+            end
+        end
+
+        for obj in pairs(known) do
+            if not obj.Parent then known[obj] = nil end
+        end
+    end
+end)
+
+--======================= VÒNG NHẶT TRÁI (QUEUE) =====================--
+task.spawn(function()
+    while State.running do
+        task.wait(0.2)
+        if #State.pending > 0 then
+            local f = table.remove(State.pending, 1)
+            if f and f.part and f.part.Parent then
+                collectFruit(f)
+                task.wait(0.5)
+            end
+        end
+    end
+end)
+
+--========================== VÒNG QUYẾT ĐỊNH =========================--
+task.spawn(function()
+    task.wait(4)
+    while State.running do
+        task.wait(1)
+        local now = os.time()
+
+        -- 1) cất trái nếu đủ số lượng
+        if CONFIG.AutoStore then
+            local inv = fruitsInBackpack()
+            if #inv >= CONFIG.StoreAfter then
+                storeFruits()
+            end
+        end
+
+        -- 2) có trái trên map -> ở lại nhặt
+        local onMap = scanWorldFruits()
+        State.fruits = onMap
+
+        if #onMap > 0 then
+            State.status = "Trên map có " .. #onMap .. " trái - đang nhặt"
+            State.hopReadyAt = now + 12
+        else
+            local waiting = false
+            local pred = predictNext(game.JobId)
+
+            if CONFIG.SmartWait and pred then
+                local dt = pred - now
+                if dt >= -30 and dt <= CONFIG.WaitFruitSec then
+                    waiting = true
+                    if dt > 0 then
+                        State.status = "Server này sắp ra trái (~" .. dt .. "s) - đứng đợi"
+                    else
+                        State.status = "Quá giờ dự đoán - chờ thêm chút"
+                    end
+                    local hold = now + math.max(30, dt + 30)
+                    if State.hopReadyAt == nil or hold > State.hopReadyAt then
+                        State.hopReadyAt = hold
+                    end
+                end
+            end
+
+            if not waiting then
+                State.status = "Không có trái - chuẩn bị hop"
+            end
+        end
+
+        -- 3) hop khi hết thời gian chờ
+        local ready = State.hopReadyAt or (State.joinAt + CONFIG.HopDelay)
+        if CONFIG.AutoHop and now >= ready and (now - State.lastHop) > CONFIG.HopCooldown then
+            State.lastHop       = now
+            State.hopReadyAt    = now + CONFIG.HopDelay
+            hopNow()
+        end
+    end
+end)
+
+--============================= ANTI AFK =============================--
+if CONFIG.AntiAFK then
+    pcall(function()
+        LP.Idled:Connect(function()
+            pcall(function()
+                VirtualUser:CaptureController()
+                VirtualUser:ClickButton2(Vector2.new())
+            end)
+        end)
+    end)
+end
+
+--=============================== UI =================================--
+local UI = {}
+
+local function buildUI()
+    local ok = pcall(function()
+        local pg = LP:FindFirstChildOfClass("PlayerGui") or LP:WaitForChild("PlayerGui")
+        local old = pg:FindFirstChild("BF_AutoFruit")
+        if old then old:Destroy() end
+
+        local gui = Instance.new("ScreenGui")
+        gui.Name          = "BF_AutoFruit"
+        gui.ResetOnSpawn  = false
+        gui.IgnoreGuiInset = true
+        gui.DisplayOrder  = 999
+        gui.Parent        = pg
+
+        local frame = Instance.new("Frame")
+        frame.Name                   = "Main"
+        frame.Position               = UDim2.new(0, 18, 0, 90)
+        frame.Size                   = UDim2.new(0, 256, 0, 0)
+        frame.AutomaticSize          = Enum.AutomaticSize.Y
+        frame.BackgroundColor3       = Color3.fromRGB(16, 17, 22)
+        frame.BackgroundTransparency = 0.05
+        frame.BorderSizePixel        = 0
+        frame.Active                 = true
+        frame.Draggable              = true
+        frame.Parent                 = gui
+
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(0, 10)
+        corner.Parent = frame
+
+        local stroke = Instance.new("UIStroke")
+        stroke.Color     = Color3.fromRGB(58, 62, 80)
+        stroke.Thickness = 1
+        stroke.Parent    = frame
+
+        local pad = Instance.new("UIPadding")
+        pad.PaddingTop    = UDim.new(0, 8)
+        pad.PaddingBottom = UDim.new(0, 8)
+        pad.PaddingLeft   = UDim.new(0, 8)
+        pad.PaddingRight  = UDim.new(0, 8)
+        pad.Parent = frame
+
+        local layout = Instance.new("UIListLayout")
+        layout.Padding   = UDim.new(0, 5)
+        layout.SortOrder = Enum.SortOrder.LayoutOrder
+        layout.Parent    = frame
+
+        -- tiêu đề
+        local title = Instance.new("TextLabel")
+        title.Size                   = UDim2.new(1, 0, 0, 26)
+        title.BackgroundTransparency = 1
+        title.Font                   = Enum.Font.GothamBold
+        title.TextSize               = 15
+        title.TextColor3             = Color3.fromRGB(120, 220, 150)
+        title.TextXAlignment         = Enum.TextXAlignment.Left
+        title.Text                   = "  🍇 FRUIT HUNTER"
+        title.LayoutOrder            = 1
+        title.Parent                 = frame
+
+        local function addToggle(text, key, order)
+            local btn = Instance.new("TextButton")
+            btn.Size             = UDim2.new(1, 0, 0, 30)
+            btn.BorderSizePixel  = 0
+            btn.AutoButtonColor  = false
+            btn.Font             = Enum.Font.GothamMedium
+            btn.TextSize         = 13
+            btn.TextColor3       = Color3.fromRGB(232, 234, 240)
+            btn.TextXAlignment   = Enum.TextXAlignment.Left
+            btn.LayoutOrder      = order
+            btn.Parent           = frame
+
+            local c = Instance.new("UICorner")
+            c.CornerRadius = UDim.new(0, 6)
+            c.Parent = btn
+
+            local function paint()
+                if CONFIG[key] then
+                    btn.BackgroundColor3 = Color3.fromRGB(32, 110, 66)
+                    btn.Text = "  ✔ " .. text
+                else
+                    btn.BackgroundColor3 = Color3.fromRGB(38, 40, 50)
+                    btn.Text = "  ✘ " .. text
+                end
+            end
+            paint()
+
+            btn.MouseButton1Click:Connect(function()
+                CONFIG[key] = not CONFIG[key]
+                paint()
+                saveDB()
+            end)
+
+            return btn
+        end
+
+        addToggle("Tự nhặt trái",     "AutoCollect", 2)
+        addToggle("Tự cất trái",      "AutoStore",   3)
+        addToggle("Tự hop server",    "AutoHop",     4)
+        addToggle("Đợi trái sắp ra",  "SmartWait",   5)
+        addToggle("Chống AFK",        "AntiAFK",     6)
+
+        local actionRow = Instance.new("Frame")
+        actionRow.Size                   = UDim2.new(1, 0, 0, 32)
+        actionRow.BackgroundTransparency = 1
+        actionRow.LayoutOrder            = 7
+        actionRow.Parent                 = frame
+
+        local rowLayout = Instance.new("UIListLayout")
+        rowLayout.FillDirection = Enum.FillDirection.Horizontal
+        rowLayout.Padding       = UDim.new(0, 5)
+        rowLayout.Parent        = actionRow
+
+        local function addAction(text, order, callback)
+            local btn = Instance.new("TextButton")
+            btn.Size             = UDim2.new(0.5, -3, 1, 0)
+            btn.BackgroundColor3 = Color3.fromRGB(46, 62, 110)
+            btn.BorderSizePixel  = 0
+            btn.AutoButtonColor  = true
+            btn.Font             = Enum.Font.GothamSemibold
+            btn.TextSize         = 12
+            btn.TextColor3       = Color3.fromRGB(235, 240, 255)
+            btn.Text             = text
+            btn.LayoutOrder      = order
+            btn.Parent           = actionRow
+
+            local c = Instance.new("UICorner")
+            c.CornerRadius = UDim.new(0, 6)
+            c.Parent = btn
+
+            btn.MouseButton1Click:Connect(callback)
+            return btn
+        end
+
+        addAction("Hop ngay", 1, function()
+            task.spawn(function() hopNow() end)
+        end)
+
+        addAction("Cất trái", 2, function()
+            task.spawn(function() storeFruits() end)
+        end)
+
+        local status = Instance.new("TextLabel")
+        status.Size                   = UDim2.new(1, 0, 0, 0)
+        status.AutomaticSize          = Enum.AutomaticSize.Y
+        status.BackgroundTransparency = 1
+        status.Font                   = Enum.Font.Gotham
+        status.TextSize               = 11
+        status.TextWrapped            = true
+        status.TextColor3             = Color3.fromRGB(170, 176, 195)
+        status.TextXAlignment         = Enum.TextXAlignment.Left
+        status.Text                   = "  Đang khởi động..."
+        status.LayoutOrder            = 8
+        status.Parent                 = frame
+
+        UI.status = status
+    end)
+    if not ok then
+        log("Không vẽ được UI (executor chặn ScreenGui) - vẫn chạy ẩn")
+    end
+end
+
+buildUI()
+
+--========================== CẬP NHẬT UI =============================--
+task.spawn(function()
+    while State.running do
+        task.wait(0.5)
+        if UI.status then
+            pcall(function()
+                local onServer = os.time() - State.joinAt
+                local text = string.format(
+                    "  Server: %s | %d người | ở %.0fs\n  Nhặt: %d | Cất: %d\n  %s",
+                    string.sub(game.JobId, 1, 8),
+                    #Players:GetPlayers(),
+                    onServer,
+                    State.collected,
+                    State.stored,
+                    State.status
+                )
+                UI.status.Text = text
+            end)
+        end
+    end
+end)
+
+log("Đã load. Nhặt=" .. tostring(CONFIG.AutoCollect)
+    .. " Cất=" .. tostring(CONFIG.AutoStore)
+    .. " Hop=" .. tostring(CONFIG.AutoHop)
+    .. " SmartWait=" .. tostring(CONFIG.SmartWait))
+notify("Fruit Hunter", "Đã bật - kiểm tra menu bên trái màn hình", 4)
