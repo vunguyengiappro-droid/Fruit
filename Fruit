@@ -1,8 +1,10 @@
---=====================================================================
---  BLOX FRUITS - AUTO FRUIT HUNTER  v1.0
+====================================================================
+--  BLOX FRUITS - AUTO FRUIT HUNTER  v1.2
+--  v1.2: tự nhận tên trái (game đổi tên / thêm trái mới vẫn nhặt được)
+--        + sửa lỗi thiếu hàm fruitsInBackpack (AutoStore chạy được)
 --  Tính năng:
 --    + Tự nhặt trái (teleport tới trái + firetouch)
---    + Tự cất trái vào kho (Fruit Dealer remote)
+--    + Tự cất trái vào kho (tới NPC Fruit Dealer + remote dự phòng)
 --    + Tự hop server (Roblox public server list)
 --    + Dự đoán server sắp ra trái -> đứng lại đợi -> hop
 --    + Ưu tiên hop vào server ĐÃ TỪNG có trái / sắp tới giờ ra trái
@@ -36,20 +38,71 @@ local CONFIG = {
     HopCooldown  = 12,        -- chống hop liên tục
 }
 
---======================== DANH SÁCH TRÁI ============================--
-local FRUIT_NAMES = {
-    "Rocket", "Spin", "Chop", "Spring", "Bomb", "Smoke", "Spike",
-    "Flame", "Falcon", "Ice", "Sand", "Dark", "Diamond", "Light",
-    "Rubber", "Barrier", "Ghost", "Magma", "Quake", "Buddha",
-    "Love", "Spider", "Sound", "Phoenix", "Portal", "Rumble",
-    "Pain", "Blizzard", "Gravity", "Mammoth", "T-Rex", "Dough",
-    "Shadow", "Venom", "Control", "Spirit", "Dragon", "Leopard",
-    "Kitsune", "Yeti", "Gas", "Tiger", "Creation",
-}
-local FRUIT_SET = {}
-for i = 1, #FRUIT_NAMES do
-    FRUIT_SET[FRUIT_NAMES[i]] = true
+--================ DANH SÁCH TRÁI (v1.2 - TỰ NHẬN TÊN MỚI) ===========--
+-- Game đổi tên trái là chuyện thường, nên danh sách dưới đây chỉ là "gợi ý".
+-- Script còn tự học tên trái từ chính game (Workspace.Fruits, ReplicatedStorage.Fruits)
+-- và nhận MỌI thứ nằm trong Workspace.Fruits kể cả trái mới chưa biết tên.
+
+local FRUIT_ALIAS = {}
+
+local function normName(s)
+    s = string.lower(tostring(s))
+    s = string.gsub(s, "[^%w]", "")
+    return s
 end
+
+local ALIAS_BAD = {
+    model = true, tool = true, folder = true, part = true, handle = true,
+    clone = true, meshpart = true, object = true, fruit = true, fruits = true,
+    spawner = true, new = true, [""] = true,
+}
+
+local function addAlias(name)
+    local n = normName(name)
+    if n ~= "" and #n >= 3 and not ALIAS_BAD[n] then FRUIT_ALIAS[n] = true end
+end
+
+-- Danh sách cũ + alias của mấy trái hay bị đổi tên
+local SEED_NAMES = {
+    "Rocket", "Spin", "Blade", "Spring", "Bomb", "Smoke", "Spike",
+    "Flame", "Ice", "Sand", "Dark", "Diamond", "Eagle", "Falcon", "Chop",
+    "Light", "Rubber", "Barrier", "Magma", "Ghost", "Revive",
+    "Quake", "Buddha", "Love", "Spider", "Sound", "Phoenix", "Portal",
+    "Rumble", "Pain", "Blizzard",
+    "Gravity", "Mammoth", "T-Rex", "Trex", "Dough", "Shadow", "Venom",
+    "Control", "Spirit", "Dragon", "Leopard", "Kitsune", "Yeti", "Gas",
+    "Tiger", "Creation", "Magnet",
+}
+for i = 1, #SEED_NAMES do addAlias(SEED_NAMES[i]) end
+
+-- Học tên trái thật từ game (chạy lúc load + bổ sung mỗi 30s)
+local learnedAt = 0
+local function learnFruitNames(force)
+    if not force and os.time() - learnedAt < 30 then return end
+    learnedAt = os.time()
+
+    local function eat(container)
+        if not container then return end
+        pcall(function()
+            local kids = container:GetChildren()
+            for i = 1, #kids do
+                local o = kids[i]
+                if o:IsA("Model") or o:IsA("Tool") or o:IsA("Folder")
+                   or o:IsA("StringValue") or o:IsA("Configuration") then
+                    addAlias(o.Name)
+                end
+            end
+        end)
+    end
+
+    eat(Workspace:FindFirstChild("Fruits"))
+    eat(ReplicatedStorage:FindFirstChild("Fruits"))
+    local assets = ReplicatedStorage:FindFirstChild("Assets")
+    if assets then eat(assets:FindFirstChild("Fruits")) end
+    local rf = ReplicatedStorage:FindFirstChild("FruitData")
+    if rf then eat(rf) end
+end
+learnFruitNames(true)
 
 --====================== LƯU / ĐỌC DỮ LIỆU ===========================--
 local FS_DIR = "BF_FruitHunter"
@@ -134,11 +187,68 @@ local function getHum()
     return char:FindFirstChildOfClass("Humanoid")
 end
 
+local function insideFruitFolder(obj)
+    local cur = obj
+    local depth = 0
+    while cur and cur ~= Workspace and depth < 5 do
+        if normName(cur.Name) == "fruits" then return true end
+        cur = cur.Parent
+        depth = depth + 1
+    end
+    return false
+end
+
+local function fruitCandidates(obj)
+    local out = { tostring(obj.Name) }
+    pcall(function()
+        local attrs = obj:GetAttributes()
+        for _, v in pairs(attrs) do
+            if type(v) == "string" and #v > 1 and #v < 48 then table.insert(out, v) end
+        end
+    end)
+    pcall(function()
+        local kids = obj:GetChildren()
+        for i = 1, #kids do
+            local ch = kids[i]
+            if ch:IsA("StringValue") then
+                local ok, v = pcall(function() return ch.Value end)
+                if ok and type(v) == "string" and #v > 1 and #v < 48 then table.insert(out, v) end
+            end
+        end
+    end)
+    return out
+end
+
+local function matchFruitName(raw)
+    local n = normName(raw)
+    if n == "" or #n < 3 or ALIAS_BAD[n] then return nil end
+    if FRUIT_ALIAS[n] then return n end
+
+    -- tên có đuôi lạ: "Dragon Fruit", "DragonV2", "T Rex 2"...
+    for alias in pairs(FRUIT_ALIAS) do
+        if #alias >= 4 and string.find(n, alias, 1, true) then return alias end
+    end
+    -- tên viết tắt: "Kits" -> kitsune
+    if #n >= 4 then
+        for alias in pairs(FRUIT_ALIAS) do
+            if #alias > #n and string.find(alias, n, 1, true) then return alias end
+        end
+    end
+    return nil
+end
+
+-- Trả về tên trái. Nếu nằm trong Workspace.Fruits mà tên lạ (game mới đổi)
+-- thì vẫn tính là trái, trả về tên gốc để log lại.
 local function fruitNameOf(obj)
-    local name = obj.Name
-    if FRUIT_SET[name] then return name end
-    for fname in pairs(FRUIT_SET) do
-        if string.find(name, fname, 1, true) then return fname end
+    if not obj then return nil end
+    local cands = fruitCandidates(obj)
+    for i = 1, #cands do
+        local hit = matchFruitName(cands[i])
+        if hit then return hit end
+    end
+    if insideFruitFolder(obj) then
+        local raw = tostring(obj.Name)
+        if not ALIAS_BAD[normName(raw)] then return raw end
     end
     return nil
 end
@@ -147,6 +257,8 @@ end
 local function scanWorldFruits()
     local out = {}
     local seen = {}
+
+    learnFruitNames(false)
 
     local folder = Workspace:FindFirstChild("Fruits")
     if folder then
@@ -234,64 +346,379 @@ local function collectFruit(f)
 end
 
 --============================ CẤT TRÁI ==============================--
-local function commF()
-    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
-    if not remotes then return nil end
-    return remotes:FindFirstChild("CommF_")
+-- Blox Fruits không cho cất trái bằng remote khi đứng xa NPC.
+-- Thứ tự thử: 1) tới NPC Fruit Dealer + bấm prompt + bấm nút Store
+--             2) gọi remote CommF_ / remote có chữ "store"
+-- Cách nào ăn thì ghi lại vào State.lastStoreMethod
+
+local function lower(s)
+    return string.lower(tostring(s))
 end
 
-local function fruitsInBackpack()
-    local list = {}
+local function inventoryState()
     local bp = LP:FindFirstChild("Backpack")
-    if not bp then return list end
-    local kids = bp:GetChildren()
-    for i = 1, #kids do
-        local tool = kids[i]
-        if tool:IsA("Tool") and fruitNameOf(tool) then
-            table.insert(list, tool)
+    local known, total = 0, 0
+    if bp then
+        local kids = bp:GetChildren()
+        for i = 1, #kids do
+            local t = kids[i]
+            if t:IsA("Tool") then
+                total = total + 1
+                if fruitNameOf(t) then known = known + 1 end
+            end
         end
     end
-    return list
+    return known, total
+end
+
+local function inventoryCount()
+    local known, total = inventoryState()
+    -- game vừa đổi tên trái -> không khớp danh sách thì đếm theo tổng số Tool
+    if known == 0 and total > 0 then return total end
+    return known
+end
+
+local DEALER = { model = nil, checkedAt = 0 }
+
+local function isDealerName(n)
+    n = lower(n)
+    local hit = string.find(n, "dealer", 1, true)
+        or string.find(n, "fruit shop", 1, true)
+        or string.find(n, "fruitshop", 1, true)
+        or string.find(n, "fruit store", 1, true)
+    if not hit then return false end
+    return (string.find(n, "fruit", 1, true) ~= nil) or (string.find(n, "blox", 1, true) ~= nil)
+end
+
+local function findDealer()
+    if DEALER.model and DEALER.model.Parent then return DEALER.model end
+    if os.time() - DEALER.checkedAt < 20 then
+        if DEALER.model and DEALER.model.Parent then return DEALER.model end
+    end
+    DEALER.checkedAt = os.time()
+    DEALER.model = nil
+
+    local hits = {}
+    pcall(function()
+        local stack = { Workspace }
+        local scanned = 0
+        while #stack > 0 and scanned < 40000 do
+            local cur = table.remove(stack)
+            local kids = cur:GetChildren()
+            for i = 1, #kids do
+                local o = kids[i]
+                scanned = scanned + 1
+                if isDealerName(o.Name) then
+                    table.insert(hits, o)
+                end
+                if (o:IsA("Model") or o:IsA("Folder") or o:IsA("Workspace"))
+                   and #o:GetChildren() > 0 then
+                    table.insert(stack, o)
+                end
+            end
+        end
+    end)
+
+    for i = 1, #hits do
+        local o = hits[i]
+        if o:FindFirstChildWhichIsA("BasePart", true) then
+            DEALER.model = o
+            log("Thấy NPC bán trái: " .. o:GetFullName())
+            return o
+        end
+    end
+    return nil
+end
+
+local function goToDealer()
+    local d = findDealer()
+    if not d then return false end
+    local hrp = getHRP()
+    if not hrp then return false end
+    local part = d:FindFirstChildWhichIsA("BasePart", true)
+    if not part then return false end
+    pcall(function()
+        hrp.CFrame = CFrame.new(part.Position + Vector3.new(0, 3, 0) + part.CFrame.LookVector * 3)
+    end)
+    task.wait(0.45)
+    return true
+end
+
+local function firePrompts(root)
+    local fired = 0
+    if not root then return 0 end
+    pcall(function()
+        local list = root:GetDescendants()
+        for i = 1, #list do
+            local o = list[i]
+            if o:IsA("ProximityPrompt") then
+                if type(fireproximityprompt) == "function" then
+                    pcall(function() fireproximityprompt(o) end)
+                end
+                pcall(function()
+                    o:InputHoldBegin()
+                    task.wait(0.05)
+                    o:InputHoldEnd()
+                end)
+                fired = fired + 1
+            end
+        end
+    end)
+    return fired
+end
+
+local function clickStoreButtons()
+    local pg = LP:FindFirstChild("PlayerGui")
+    if not pg then return 0 end
+    local clicked = 0
+    pcall(function()
+        local list = pg:GetDescendants()
+        for i = 1, #list do
+            local o = list[i]
+            if o:IsA("GuiButton") and o.Visible then
+                local txt = lower(o.Name)
+                local okT, t2 = pcall(function() return o.Text end)
+                if okT and type(t2) == "string" then
+                    txt = txt .. " " .. lower(t2)
+                end
+                if string.find(txt, "store", 1, true)
+                   or string.find(txt, "cất", 1, true) then
+                    if type(firesignal) == "function" then
+                        pcall(function() firesignal(o.MouseButton1Click) end)
+                    end
+                    if type(getconnections) == "function" then
+                        local okC, conns = pcall(getconnections, o.MouseButton1Click)
+                        if okC and conns then
+                            for j = 1, #conns do
+                                local c = conns[j]
+                                pcall(function()
+                                    if c.Fire then c:Fire() end
+                                end)
+                            end
+                        end
+                    end
+                    clicked = clicked + 1
+                end
+            end
+        end
+    end)
+    return clicked
+end
+
+local function storeRemotes()
+    local out = {}
+    local roots = { ReplicatedStorage }
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    if remotes then table.insert(roots, remotes) end
+    for r = 1, #roots do
+        local list = roots[r]:GetDescendants()
+        for i = 1, #list do
+            local o = list[i]
+            if (o:IsA("RemoteFunction") or o:IsA("RemoteEvent"))
+               and string.find(lower(o.Name), "store", 1, true) then
+                table.insert(out, o)
+            end
+        end
+    end
+    return out
+end
+
+local function tryRemoteStore(fname, before)
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    local cf = remotes and remotes:FindFirstChild("CommF_")
+
+    if cf then
+        local cmds = { "StoreFruit", "StoreFruitAll", "Store", "FruitStore" }
+        for i = 1, #cmds do
+            pcall(function() cf:InvokeServer(cmds[i], fname) end)
+            task.wait(0.3)
+            if inventoryCount() < before then return true, "CommF_ " .. cmds[i] end
+
+            pcall(function() cf:InvokeServer(cmds[i], fname, true) end)
+            task.wait(0.25)
+            if inventoryCount() < before then return true, "CommF_ " .. cmds[i] .. " +true" end
+        end
+    end
+
+    local cands = storeRemotes()
+    for i = 1, #cands do
+        local o = cands[i]
+        if o:IsA("RemoteFunction") then
+            pcall(function() o:InvokeServer(fname) end)
+        else
+            pcall(function() o:FireServer(fname) end)
+        end
+        task.wait(0.3)
+        if inventoryCount() < before then return true, "remote " .. o:GetFullName() end
+    end
+    return false, nil
+end
+
+-- Lấy trái đang nằm trong Backpack (v1.2: hàm này bản trước bị thiếu -> AutoStore lỗi)
+local function fruitsInBackpack()
+    local out = {}
+    local bp = LP:FindFirstChild("Backpack")
+    if not bp then return out end
+
+    local kids = bp:GetChildren()
+    for i = 1, #kids do
+        local t = kids[i]
+        if t:IsA("Tool") or t:IsA("Model") then
+            if fruitNameOf(t) then table.insert(out, t) end
+        end
+    end
+
+    -- Trường hợp trái đã đổi tên mà danh sách chưa cập nhật: nhận theo chữ "fruit"
+    if #out == 0 then
+        for i = 1, #kids do
+            local t = kids[i]
+            if t:IsA("Tool") and t:FindFirstChild("Handle")
+               and string.find(normName(t.Name), "fruit", 1, true) then
+                table.insert(out, t)
+            end
+        end
+    end
+
+    return out
 end
 
 local function storeFruits()
+    if State.storing then return 0 end
+    if State.storeBlockUntil and os.time() < State.storeBlockUntil then return 0 end
+
     local list = fruitsInBackpack()
     if #list == 0 then return 0 end
-    local remote = commF()
-    if not remote then
-        log("Không tìm thấy remote CommF_ - không cất được")
-        return 0
+
+    State.storing = true
+    local before = #list
+    local names = {}
+    for i = 1, #list do names[i] = list[i].Name end
+    log("Bắt đầu cất " .. before .. " trái: " .. table.concat(names, ", "))
+
+    local okNPC = false
+
+    -- CÁCH 1: tới NPC Fruit Dealer, bấm prompt, bấm nút Store trong UI
+    if goToDealer() then
+        for round = 1, 3 do
+            firePrompts(DEALER.model)
+            task.wait(0.6)
+            clickStoreButtons()
+            task.wait(0.7)
+            if inventoryCount() < before then
+                okNPC = true
+                break
+            end
+        end
     end
 
+    if okNPC then
+        local done = before - inventoryCount()
+        State.stored = State.stored + done
+        State.lastStoreMethod = "NPC Fruit Dealer"
+        log("Cất được " .. done .. " trái qua NPC Fruit Dealer")
+        notify("Fruit Hunter", "Đã cất " .. done .. " trái vào kho", 3)
+        State.storing = false
+        return done
+    end
+
+    -- CÁCH 2: gọi remote
     local done = 0
-    for i = 1, #list do
-        local tool = list[i]
-        local fname = tool.Name
-        if tool.Parent then
-            pcall(function()
-                remote:InvokeServer("StoreFruit", fname)
-            end)
-            task.wait(0.30)
-            if tool.Parent then
-                pcall(function()
-                    remote:InvokeServer("StoreFruit", fname, true)
-                end)
-                task.wait(0.25)
-            end
-            if not tool.Parent then
-                done = done + 1
-            end
+    for i = 1, #names do
+        local okR, method = tryRemoteStore(names[i], before - done)
+        if okR then
+            done = done + 1
+            State.lastStoreMethod = method
+            log("Cất trái qua " .. tostring(method) .. ": " .. names[i])
         end
     end
 
     if done > 0 then
         State.stored = State.stored + done
-        log("Đã cất " .. done .. " trái (tổng " .. State.stored .. ")")
         notify("Fruit Hunter", "Đã cất " .. done .. " trái vào kho", 3)
     else
-        log("Cất trái thất bại (remote trả lỗi / túi chưa có trái)")
+        State.storeBlockUntil = os.time() + 20
+        log("Cất trái THẤT BẠI - đã thử NPC + remote. Bấm nút 'Chẩn đoán' trong menu rồi gửi mình phần console.")
     end
+
+    State.storing = false
     return done
+end
+
+--=========================== CHẨN ĐOÁN =============================--
+local function diagnose()
+    log("========== CHẨN ĐOÁN ==========")
+    log("JobId: " .. tostring(game.JobId) .. " | PlaceId: " .. tostring(game.PlaceId))
+
+    local bp = LP:FindFirstChild("Backpack")
+    local bn = {}
+    if bp then
+        local kids = bp:GetChildren()
+        for i = 1, #kids do
+            bn[#bn + 1] = kids[i].Name .. " [" .. kids[i].ClassName .. "]"
+        end
+    end
+    log("Backpack (" .. #bn .. "): " .. (#bn > 0 and table.concat(bn, ", ") or "trống"))
+
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    if remotes then
+        local rn = {}
+        local kids = remotes:GetChildren()
+        for i = 1, math.min(#kids, 40) do rn[#rn + 1] = kids[i].Name end
+        log("Remotes (" .. #kids .. "): " .. table.concat(rn, ", "))
+    else
+        log("KHÔNG có ReplicatedStorage.Remotes")
+    end
+
+    local wf = Workspace:FindFirstChild("Fruits")
+    if wf then
+        local fn = {}
+        local kids = wf:GetChildren()
+        for i = 1, math.min(#kids, 25) do fn[#fn + 1] = kids[i].Name end
+        log("Workspace.Fruits (" .. #kids .. "): " .. (#fn > 0 and table.concat(fn, ", ") or "trống"))
+    else
+        log("KHÔNG có Workspace.Fruits (map này để trái chỗ khác)")
+    end
+
+    local learned = 0
+    for _ in pairs(FRUIT_ALIAS) do learned = learned + 1 end
+    log("Tên trái script đã biết: " .. learned)
+
+    local onMap = scanWorldFruits()
+    local mn = {}
+    for i = 1, math.min(#onMap, 20) do mn[#mn + 1] = onMap[i].name end
+    log("Trái script đang thấy (" .. #onMap .. "): " .. (#mn > 0 and table.concat(mn, ", ") or "không có"))
+
+    local d = findDealer()
+    log("Fruit Dealer: " .. (d and d:GetFullName() or "KHÔNG TÌM THẤY"))
+
+    local pr = {}
+    pcall(function()
+        local all = Workspace:GetDescendants()
+        for i = 1, #all do
+            local o = all[i]
+            if o:IsA("ProximityPrompt") and #pr < 15 then
+                pr[#pr + 1] = (o.Parent and o.Parent.Name or "?") .. "/" .. o.Name
+            end
+        end
+    end)
+    log("ProximityPrompts: " .. (#pr > 0 and table.concat(pr, " | ") or "không có"))
+
+    local gn = {}
+    local pg = LP:FindFirstChild("PlayerGui")
+    if pg then
+        local kids = pg:GetChildren()
+        for i = 1, math.min(#kids, 20) do gn[#gn + 1] = kids[i].Name end
+    end
+    log("PlayerGui: " .. table.concat(gn, ", "))
+
+    local st = {}
+    pcall(function()
+        local cands = storeRemotes()
+        for i = 1, math.min(#cands, 15) do st[i] = cands[i]:GetFullName() end
+    end)
+    log("Remote có chữ 'store': " .. (#st > 0 and table.concat(st, " | ") or "không có"))
+    log("Cách cất ăn lần cuối: " .. tostring(State.lastStoreMethod or "-"))
+    log("===============================")
 end
 
 --====================== DỰ ĐOÁN GIỜ RA TRÁI =========================--
@@ -663,9 +1090,9 @@ local function buildUI()
         rowLayout.Padding       = UDim.new(0, 5)
         rowLayout.Parent        = actionRow
 
-        local function addAction(text, order, callback)
+        local function addAction(text, order, callback, w)
             local btn = Instance.new("TextButton")
-            btn.Size             = UDim2.new(0.5, -3, 1, 0)
+            btn.Size             = UDim2.new(w or 0.5, -3, 1, 0)
             btn.BackgroundColor3 = Color3.fromRGB(46, 62, 110)
             btn.BorderSizePixel  = 0
             btn.AutoButtonColor  = true
@@ -684,13 +1111,17 @@ local function buildUI()
             return btn
         end
 
-        addAction("Hop ngay", 1, function()
+        addAction("Hop", 1, function()
             task.spawn(function() hopNow() end)
-        end)
+        end, 0.33)
 
         addAction("Cất trái", 2, function()
             task.spawn(function() storeFruits() end)
-        end)
+        end, 0.33)
+
+        addAction("Chẩn đoán", 3, function()
+            task.spawn(function() diagnose() end)
+        end, 0.34)
 
         local status = Instance.new("TextLabel")
         status.Size                   = UDim2.new(1, 0, 0, 0)
